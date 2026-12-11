@@ -67,6 +67,8 @@ export const CAPTURE_TTL_MS = CAPTURE_TTL_MINUTES * MS_PER_MINUTE
 export const TTS_TIMEOUT_MS = 20_000
 export const WS_IDLE_TIMEOUT_SECONDS = 120
 export const PHONE_ACTION_TIMEOUT_MS = 25_000
+/** Starting a recording can take several camera start attempts on the glasses */
+export const RECORDING_START_TIMEOUT_MS = 120_000
 export const MAX_ACTION_RESULT_CHARS = 300
 
 // ── Memory ─────────────────────────────────────────────────────────────

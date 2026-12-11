@@ -536,9 +536,10 @@ const TOOL_HANDLERS: Readonly<Record<string, (args: ToolArgs) => Promise<ToolRes
     const id = nextId()
     const outcome = new Promise<string>(resolve => {
       pendingActions.set(id, resolve)
+      const timeout = payload.action === 'record_video_start' ? C.RECORDING_START_TIMEOUT_MS : C.PHONE_ACTION_TIMEOUT_MS
       setTimeout(() => {
         if (pendingActions.delete(id)) resolve('No response from the iPhone – is the app in the foreground?')
-      }, C.PHONE_ACTION_TIMEOUT_MS).unref()
+      }, timeout).unref()
     })
     broadcast({ type: 'phone_action', id, ...payload })
     logActivity({ direction: 'out', source: 'claude', text: `📱 ${payload.action}${payload.label ? `: ${payload.label}` : ''}` })
