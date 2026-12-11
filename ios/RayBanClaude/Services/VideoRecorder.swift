@@ -20,7 +20,6 @@ final class VideoRecorder: @unchecked Sendable {
     static let segmentDuration = CMTime(seconds: 300, preferredTimescale: 600)
     /// Bit rate for frames that have to be encoded on the phone (720p HEVC)
     private static let encodeBitRate = 6_000_000
-    private static let audioBitRate = 64_000
     private static let fileExtension = "mp4"
 
     let outputDirectory: URL
@@ -39,6 +38,10 @@ final class VideoRecorder: @unchecked Sendable {
     /// Result of the current recording, reported on stop
     private var finishedSegments = 0
     private var lastError: String?
+    /// Set after a file with audio failed: the rest of this recording is written without sound
+    private var audioDisabled = false
+    /// What the open file contains, for error messages (e.g. "hvc1 passthrough", "audio 16000 Hz x1")
+    private var segmentDescription = ""
     /// Mirror of `isRecording` for the frame callback, without waiting for the queue
     private let flagLock = NSLock()
     private var flag = false
@@ -82,6 +85,7 @@ final class VideoRecorder: @unchecked Sendable {
             self.timeOffset = nil
             self.finishedSegments = 0
             self.lastError = nil
+            self.audioDisabled = false
         }
     }
 
@@ -124,9 +128,7 @@ final class VideoRecorder: @unchecked Sendable {
             }
             guard let writer = self.writer, let input = self.videoInput, input.isReadyForMoreMediaData else { return } // drop when busy
             if !input.append(retimed) {
-                self.lastError = writer.error?.localizedDescription ?? "Video frame rejected"
-                print("[Video] Append failed: \(self.lastError ?? "")")
-                self.closeSegment {}
+                self.fail("Video frame rejected", writer: writer)
             }
         }
     }
@@ -171,16 +173,18 @@ final class VideoRecorder: @unchecked Sendable {
         guard let copy = Self.copy(buffer) else { return }
         let time = CMClockMakeHostTimeFromSystemUnits(hostTime)
         queue.async {
-            guard self.isRecording else { return }
+            guard self.isRecording, !self.audioDisabled else { return }
             self.lastAudioFormat = copy.format
-            guard self.writer != nil, let start = self.segmentStart, time >= start else { return }
+            guard let writer = self.writer, let start = self.segmentStart, time >= start else { return }
             if self.segmentAudioFormat != copy.format {
                 self.closeSegment {} // route changed or audio came late – the next frame opens a file with audio
                 return
             }
             guard let input = self.audioInput, input.isReadyForMoreMediaData,
                   let sample = Self.sampleBuffer(from: copy, at: time) else { return }
-            input.append(sample)
+            if !input.append(sample) {
+                self.fail("Audio sample rejected", writer: writer)
+            }
         }
     }
 
@@ -197,12 +201,16 @@ final class VideoRecorder: @unchecked Sendable {
         self.writer = writer
         audioInput = nil
         audioFormat = nil
-        segmentAudioFormat = lastAudioFormat
-        if let format = lastAudioFormat { addAudioInput(for: format) }
+        segmentAudioFormat = audioDisabled ? nil : lastAudioFormat
+        if let format = segmentAudioFormat { addAudioInput(for: format) }
+        segmentDescription = Self.describe(firstFrame) + (audioInput.map { _ in
+            ", audio \(Int(segmentAudioFormat?.sampleRate ?? 0)) Hz x\(segmentAudioFormat?.channelCount ?? 0)"
+        } ?? ", no audio")
         guard writer.startWriting() else {
             self.writer = nil
-            lastError = writer.error?.localizedDescription ?? "Cannot start writing"
-            print("[Video] Cannot start writing: \(writer.error?.localizedDescription ?? "unknown")")
+            if audioInput != nil { audioDisabled = true }
+            lastError = Self.message("Cannot start writing", writer.error, segmentDescription)
+            print("[Video] \(lastError ?? "")")
             return false
         }
         writer.startSession(atSourceTime: time)
@@ -220,7 +228,7 @@ final class VideoRecorder: @unchecked Sendable {
             AVFormatIDKey: kAudioFormatMPEG4AAC,
             AVNumberOfChannelsKey: Int(format.channelCount),
             AVSampleRateKey: format.sampleRate,
-            AVEncoderBitRateKey: Self.audioBitRate,
+            // No fixed bit rate: the glasses microphone runs at 8 or 16 kHz, where a fixed AAC rate can be invalid
         ]
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
         input.expectsMediaDataInRealTime = true
@@ -236,6 +244,8 @@ final class VideoRecorder: @unchecked Sendable {
             return
         }
         let startDate = segmentStartDate
+        let description = segmentDescription
+        let hadAudio = audioInput != nil
         self.writer = nil
         videoInput?.markAsFinished()
         audioInput?.markAsFinished()
@@ -250,7 +260,10 @@ final class VideoRecorder: @unchecked Sendable {
                     self?.onSegmentFinished?(writer.outputURL, startDate)
                 }
             } else {
-                self?.queue.async { self?.lastError = writer.error?.localizedDescription ?? "Segment could not be finished" }
+                self?.queue.async {
+                    if hadAudio { self?.audioDisabled = true }
+                    self?.lastError = Self.message("Segment could not be finished", writer.error, description)
+                }
                 print("[Video] Segment failed: \(writer.error?.localizedDescription ?? "unknown")")
                 try? FileManager.default.removeItem(at: writer.outputURL)
             }
@@ -258,7 +271,33 @@ final class VideoRecorder: @unchecked Sendable {
         }
     }
 
+    /// A frame or sample was refused: remember why, close the file. If the file had audio, the next
+    /// file is written without it (the AAC encoder is the usual suspect on low-rate headset audio).
+    private func fail(_ what: String, writer: AVAssetWriter) {
+        if audioInput != nil { audioDisabled = true }
+        lastError = Self.message(what, writer.error, segmentDescription)
+        print("[Video] \(lastError ?? "")")
+        closeSegment {}
+    }
+
     // MARK: Helpers
+
+    private static func message(_ what: String, _ error: Error?, _ description: String) -> String {
+        guard let error = error as NSError? else { return "\(what) (\(description))" }
+        let underlying = (error.userInfo[NSUnderlyingErrorKey] as? NSError).map { ", underlying \($0.domain) \($0.code)" } ?? ""
+        return "\(what): \(error.localizedDescription) [\(error.domain) \(error.code)\(underlying)] (\(description))"
+    }
+
+    private static func describe(_ frame: CMSampleBuffer) -> String {
+        if let pixels = CMSampleBufferGetImageBuffer(frame) {
+            return "decoded \(CVPixelBufferGetWidth(pixels))x\(CVPixelBufferGetHeight(pixels)), encoded on phone"
+        }
+        guard let format = CMSampleBufferGetFormatDescription(frame) else { return "unknown video" }
+        let code = CMFormatDescriptionGetMediaSubType(format)
+        let fourCC = String((0..<4).compactMap { UnicodeScalar((code >> (24 - $0 * 8)) & 0xFF).map(Character.init) })
+        let size = CMVideoFormatDescriptionGetDimensions(format)
+        return "\(fourCC) \(size.width)x\(size.height) passthrough"
+    }
 
     private static func videoInput(for frame: CMSampleBuffer) -> AVAssetWriterInput {
         let format = CMSampleBufferGetFormatDescription(frame)
