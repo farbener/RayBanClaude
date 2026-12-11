@@ -45,6 +45,16 @@ const BASE64_GROUP_BYTES = 3
 const BASE64_GROUP_CHARS = 4
 export const MAX_IMAGE_BASE64_CHARS = Math.ceil(MAX_IMAGE_BYTES / BASE64_GROUP_BYTES) * BASE64_GROUP_CHARS + BASE64_GROUP_CHARS
 
+// ── Video uploads (glasses recordings, see lib/video.ts) ──────────────────────
+export const VIDEO_CHUNK_MAX_MB = 8
+export const VIDEO_CHUNK_MAX_BYTES = VIDEO_CHUNK_MAX_MB * BYTES_PER_MB
+export const VIDEO_MAX_MB = 4096                // one segment (5 min at 720p is far below this)
+export const VIDEO_MAX_BYTES = VIDEO_MAX_MB * BYTES_PER_MB
+export const VIDEO_PARTIAL_TTL_DAYS = 7
+export const MP4_FTYP = 'ftyp'
+export const MP4_BRAND_START = 4
+export const MP4_BRAND_END = 8
+
 // ── Times ─────────────────────────────────────────────────────────────────
 export const FILE_TTL_HOURS = 24
 export const FILE_TTL_MS = FILE_TTL_HOURS * MS_PER_HOUR
@@ -100,8 +110,10 @@ export const HTTP_BAD_REQUEST = 400
 export const HTTP_UNAUTHORIZED = 401
 export const HTTP_FORBIDDEN = 403
 export const HTTP_NOT_FOUND = 404
+export const HTTP_CONFLICT = 409
 export const HTTP_PAYLOAD_TOO_LARGE = 413
 export const HTTP_UNSUPPORTED_MEDIA = 415
+export const HTTP_UNPROCESSABLE = 422
 export const HTTP_TOO_MANY_REQUESTS = 429
 export const HTTP_INTERNAL_ERROR = 500
 export const HTTP_NOT_IMPLEMENTED = 501

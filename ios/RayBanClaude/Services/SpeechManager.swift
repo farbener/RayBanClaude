@@ -296,8 +296,8 @@ final class SpeechManager: NSObject, ObservableObject {
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 throw SpeechError.inputNotReady
             }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
-                sink.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, when in
+                sink.append(buffer, at: when)
             }
             tapInstalled = true
         }
@@ -305,6 +305,12 @@ final class SpeechManager: NSObject, ObservableObject {
             audioEngine.prepare()
             try audioEngine.start()
         }
+    }
+
+    /// Microphone audio for a video recording (nil = off). Also starts the microphone if the wake word is off.
+    func setRecordingTap(_ tap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?) {
+        sink.setRecordingTap(tap)
+        if tap != nil { try? ensureEngineRunning() }
     }
 
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
@@ -504,6 +510,14 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 final class RecognitionSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var recordingTap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+
+    /// Microphone audio for a video recording (nil = off)
+    func setRecordingTap(_ tap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?) {
+        lock.lock()
+        recordingTap = tap
+        lock.unlock()
+    }
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -511,11 +525,13 @@ final class RecognitionSink: @unchecked Sendable {
         lock.unlock()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    func append(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         lock.lock()
         let current = request
+        let tap = recordingTap
         lock.unlock()
         current?.append(buffer)
+        tap?(buffer, when)
     }
 }
 

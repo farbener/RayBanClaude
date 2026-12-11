@@ -64,6 +64,8 @@ final class SessionViewModel: ObservableObject {
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
     let phoneActions = PhoneActionHandler()
+    /// Finished video segments wait here until they are on the server (Wi-Fi only)
+    let videoUploader = VideoUploader()
     let directClient = DirectClaudeClient()
     /// What Claude remembers about you – in demo mode only in memory
     let memory = MemoryStore(persistent: !DemoMode.isActive)
@@ -305,7 +307,48 @@ final class SessionViewModel: ObservableObject {
         }
     }
 
+    private func setupVideoRecording() {
+        let uploader = videoUploader
+        uploader.endpoint = { [weak self] in
+            guard let self, self.config.connectionMode == .channel, let base = self.config.baseURL,
+                  !self.config.channelToken.isEmpty else { return nil }
+            return (base, self.config.channelToken)
+        }
+        rayBanManager.videoRecorder.onSegmentFinished = { file, recordedAt in
+            Task { @MainActor in uploader.enqueue(file, recordedAt: recordedAt) }
+        }
+        rayBanManager.onRecordingFailed = { [weak self] message in
+            self?.speechManager.setRecordingTap(nil)
+            self?.transcript.append(TranscriptMessage(role: .system, text: "🎬 \(message)"))
+            self?.speak(message, audioPath: nil)
+        }
+        phoneActions.startRecording = { [weak self] in
+            guard let self else { return ActionResult(ok: false, message: "Not available") }
+            guard self.activeFrameSource == .rayBan else {
+                return ActionResult(ok: false, message: "Recording needs the glasses as camera")
+            }
+            let recorder = self.rayBanManager.videoRecorder
+            self.speechManager.setRecordingTap { buffer, when in
+                recorder.appendAudio(buffer, hostTime: when.hostTime)
+            }
+            if let error = await self.rayBanManager.startVideoRecording() {
+                self.speechManager.setRecordingTap(nil)
+                return ActionResult(ok: false, message: error)
+            }
+            return ActionResult(ok: true, message: "Recording started. Clips are saved in 5-minute parts and upload over Wi-Fi.")
+        }
+        phoneActions.stopRecording = { [weak self] in
+            guard let self else { return ActionResult(ok: false, message: "Not available") }
+            guard self.rayBanManager.isRecordingVideo else { return ActionResult(ok: true, message: "No recording was running") }
+            await self.rayBanManager.stopVideoRecording()
+            self.speechManager.setRecordingTap(nil)
+            self.videoUploader.kick()
+            return ActionResult(ok: true, message: "Recording stopped. It uploads over Wi-Fi.")
+        }
+    }
+
     private func setupPhoneActions() {
+        setupVideoRecording()
         phoneActions.latestPhoto = { [weak self] in
             guard let self else { return nil }
             if let recent = self.lastPhoto, Date().timeIntervalSince(recent.date) < self.lastPhotoValidity {

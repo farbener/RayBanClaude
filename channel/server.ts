@@ -37,6 +37,7 @@ import {
 } from './lib/validate.ts'
 import type { Source } from './lib/validate.ts'
 import { buildPhoneAction, PHONE_ACTION_TOOL } from './lib/phone-actions.ts'
+import { appendChunk, cleanupPartials, finishUpload, VIDEO_DIR_ENV, VideoError } from './lib/video.ts'
 import type { PhoneActionPayload } from './lib/phone-actions.ts'
 
 // ── Paths & platform ───────────────────────────────────────────────────────
@@ -114,6 +115,8 @@ readEnvFile().forEach((value, key) => {
 })
 
 const PORT = parsePort(process.env.RAYBANCLAUDE_PORT, C.DEFAULT_PORT)
+/** Folder for video recordings from the glasses (off if unset) */
+const VIDEO_DIR = process.env[VIDEO_DIR_ENV]?.trim() || undefined
 const tts = {
   key: process.env.ELEVENLABS_API_KEY ?? '',
   voice: process.env.ELEVENLABS_VOICE_ID ?? C.ELEVENLABS_DEFAULT_VOICE,
@@ -325,6 +328,18 @@ cleanupOldFiles()
 pruneHistory(HISTORY_DIR)
 setInterval(() => pruneHistory(HISTORY_DIR), C.MS_PER_HOUR).unref()
 setInterval(cleanupOldFiles, C.MS_PER_HOUR).unref()
+
+function cleanupVideoPartials(): void {
+  if (!VIDEO_DIR) return
+  try {
+    const removed = cleanupPartials(VIDEO_DIR)
+    if (removed) log(`🎬 Removed ${removed} abandoned partial video upload(s)`)
+  } catch (e) {
+    log(`Video cleanup failed: ${errorText(e)}`)
+  }
+}
+cleanupVideoPartials()
+setInterval(cleanupVideoPartials, C.MS_PER_HOUR).unref()
 
 // ── ElevenLabs TTS (optional, paid – without a key the app speaks by itself, free of charge) ──
 async function generateTTS(text: string): Promise<string | undefined> {
@@ -798,6 +813,44 @@ async function handleMessage({ req }: Ctx): Promise<Response> {
   return json({ ok: true, id: msg.id, delivered_to: clients.size })
 }
 
+// ── Video uploads (glasses recordings, resumable in chunks – see lib/video.ts) ──
+function requireVideoDir(): string {
+  if (!VIDEO_DIR) throw new HttpError(C.HTTP_NOT_IMPLEMENTED, `Video upload is not set up on this computer (${VIDEO_DIR_ENV})`)
+  return VIDEO_DIR
+}
+
+function videoFailure(e: unknown): Response {
+  if (!(e instanceof VideoError)) throw e
+  return json({ error: e.message, ...(e.size === undefined ? {} : { size: e.size }) }, e.status)
+}
+
+async function handleVideoChunk({ req }: Ctx): Promise<Response> {
+  const dir = requireVideoDir()
+  if (Number(req.headers.get('content-length') ?? 0) > C.VIDEO_CHUNK_MAX_BYTES) {
+    throw new HttpError(C.HTTP_PAYLOAD_TOO_LARGE, `Chunk is too large (max. ${C.VIDEO_CHUNK_MAX_MB} MB)`)
+  }
+  const bytes = new Uint8Array(await req.arrayBuffer())
+  try {
+    return json({ size: appendChunk(dir, req.headers.get('x-upload-id'), req.headers.get('x-offset'), bytes) })
+  } catch (e) {
+    return videoFailure(e)
+  }
+}
+
+async function handleVideoFinish({ req }: Ctx): Promise<Response> {
+  const dir = requireVideoDir()
+  const body = await readJson(req)
+  try {
+    const video = await finishUpload(dir, body.upload_id, body.sha256, body.recorded_at)
+    const megabytes = Math.round(video.bytes / C.BYTES_PER_MB)
+    log(`🎬 Video saved: ${video.name} (${megabytes} MB)`)
+    logActivity({ direction: 'in', source: 'video', text: `🎬 ${video.name} (${megabytes} MB)` })
+    return json({ ok: true, ...video })
+  } catch (e) {
+    return videoFailure(e)
+  }
+}
+
 const QR_BORDER_MODULES = 2 // quiet zone around the QR code
 
 /** Only IPv4 or simple hostnames – nothing else ends up in the pairing link. */
@@ -900,11 +953,13 @@ const ROUTES: Readonly<Record<string, Route>> = {
   // App + dashboard (token)
   'GET /api/status': {
     access: 'token',
-    handle: () => json({ status: 'ok', version: C.VERSION, clients: clients.size, tts: !!tts.key, voice: tts.voice }),
+    handle: () => json({ status: 'ok', version: C.VERSION, clients: clients.size, tts: !!tts.key, voice: tts.voice, video: !!VIDEO_DIR }),
   },
   'GET /api/activity': { access: 'token', handle: () => json({ activity: activityLog }) },
   'POST /upload': { access: 'token', handle: handleUpload },
   'POST /message': { access: 'token', handle: handleMessage },
+  'POST /api/video/chunk': { access: 'token', handle: handleVideoChunk },
+  'POST /api/video/finish': { access: 'token', handle: handleVideoFinish },
 
   // Settings (token + this PC)
   'POST /api/tts': { access: 'admin', handle: handleTtsConfig },

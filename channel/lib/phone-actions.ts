@@ -1,7 +1,8 @@
 /**
  * Actions Claude can trigger on the iPhone (`phone_action` tool):
  * timer, alarm, cancel timer, call, message, navigation, reminder,
- * save photo to the library, location (also "remember where I parked").
+ * save photo to the library, location (also "remember where I parked"),
+ * start/stop a video recording from the glasses camera (uploaded to the PC later over Wi-Fi).
  *
  * Every action is validated here via an allowlist. Calls, messages and navigation
  * are always confirmed by the user on the iPhone – Claude cannot trigger anything secretly.
@@ -12,6 +13,7 @@ import { cleanText } from './validate.ts'
 
 export const PHONE_ACTIONS = [
   'timer', 'alarm', 'cancel_timer', 'call', 'message', 'navigate', 'reminder', 'save_photo', 'location',
+  'record_video_start', 'record_video_stop',
 ] as const
 export type PhoneActionName = (typeof PHONE_ACTIONS)[number]
 
@@ -94,6 +96,8 @@ const BUILDERS: Readonly<Record<PhoneActionName, (args: Args) => PhoneActionPayl
   },
   save_photo: () => ({ action: 'save_photo' }),
   location: args => ({ action: 'location', label: optionalText(args.label, MAX_LABEL_CHARS) }),
+  record_video_start: () => ({ action: 'record_video_start' }),
+  record_video_stop: () => ({ action: 'record_video_stop' }),
 }
 
 function isPhoneAction(raw: unknown): raw is PhoneActionName {
@@ -116,7 +120,9 @@ export const PHONE_ACTION_TOOL = {
     'label "Auto geparkt" for "merk dir, wo ich geparkt habe"; navigate back later with the stored address).',
     'For call/message pass the contact name exactly as the user said it (e.g. "Mama") – the phone looks',
     'it up locally, contacts never leave the phone. Calls, messages and navigation are always confirmed',
-    'by the user on the phone. The result tells you whether it worked.',
+    'by the user on the phone. record_video_start / record_video_stop start and stop a video recording',
+    'from the glasses camera with the glasses microphone ("start recording" / "stop recording"); the clips',
+    'stay on the phone and upload to the PC by themselves over Wi-Fi. The result tells you whether it worked.',
   ].join(' '),
   inputSchema: {
     type: 'object',

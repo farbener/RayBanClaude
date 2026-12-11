@@ -91,6 +91,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Audio (HFP) has been set up once and had time to settle
     private var audioSettled = false
 
+    // MARK: Video recording
+
+    /// A video recording is running: the camera stays on at `.high` / 30 fps and frames go to the recorder
+    @Published private(set) var isRecordingVideo = false
+    /// Writes the frames to MP4 segments; `onSegmentFinished` is set by the session
+    nonisolated let videoRecorder = VideoRecorder(
+        outputDirectory: FileManager.default.temporaryDirectory.appendingPathComponent("Recording", isDirectory: true)
+    )
+    /// Recording ended by itself (stream did not come back) – the session tells the user
+    var onRecordingFailed: ((String) -> Void)?
+    private var recordingResumeTask: Task<Void, Never>?
+    private var recordingResumeAttempts = 0
+    private let maxRecordingResumes = 5
+    private let recordingResumeDelay: UInt64 = 3_000_000_000  // 3 s
+
     // MARK: Session and gesture state
 
     private var sessionStartedAt: Date = .distantPast
@@ -108,7 +123,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
-    private let streamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    private let photoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
+    /// While recording: the toolkit's maximum (720×1280, 30 fps). Over Bluetooth the SDK may lower it by itself.
+    private let recordingStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .high, frameRate: 30)
+    private var streamConfig: StreamConfiguration { isRecordingVideo ? recordingStreamConfig : photoStreamConfig }
     /// As in Meta's BirdSpotter example: touchpad and both buttons. The capture button alone
     /// reported “active” there but delivered nothing. “Back” belongs to the app – otherwise it ends the session.
     private let inputsConfig = InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
@@ -332,6 +350,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// After the grace period without another photo: release the camera (and the session too, without gestures)
     private func scheduleIdleStop() {
         idleStopTask?.cancel()
+        guard !isRecordingVideo else { return }
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
@@ -366,6 +385,66 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func resolvePhoto(_ data: Data?) {
         photoWaiter?.resume(returning: data)
         photoWaiter = nil
+    }
+
+    // MARK: - Video recording
+
+    /// Starts a recording (nil = running, otherwise the reason it failed)
+    func startVideoRecording() async -> String? {
+        guard isArmed else { return "Select the glasses as camera first" }
+        guard !isRecordingVideo else { return nil }
+        isRecordingVideo = true
+        recordingResumeAttempts = 0
+        idleStopTask?.cancel()
+        // A camera running for photos uses the small format – restart it with the recording format
+        if camera != nil || startTask != nil {
+            startTask?.cancel()
+            startTask = nil
+            stopCamera(status: .connecting)
+        }
+        videoRecorder.start()
+        guard await bringUpCamera() else {
+            isRecordingVideo = false
+            await videoRecorder.stop()
+            scheduleIdleStop()
+            return "The glasses camera did not start"
+        }
+        return nil
+    }
+
+    /// Stops the recording and finishes the open file
+    func stopVideoRecording() async {
+        guard isRecordingVideo else { return }
+        isRecordingVideo = false
+        recordingResumeTask?.cancel()
+        recordingResumeTask = nil
+        await videoRecorder.stop()
+        guard isArmed, camera != nil else { return }
+        if keepsSession { stopCamera(status: restingStatus) } else { teardown(status: .standby) }
+    }
+
+    /// Stream dropped during a recording: close the file and bring the camera back a few times
+    private func recordingInterrupted() {
+        videoRecorder.breakSegment()
+        guard recordingResumeTask == nil else { return }
+        recordingResumeTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: self.recordingResumeDelay)
+            self.recordingResumeTask = nil
+            guard !Task.isCancelled, self.isRecordingVideo, !self.isRunning else { return }
+            self.recordingResumeAttempts += 1
+            if self.recordingResumeAttempts > self.maxRecordingResumes {
+                await self.stopVideoRecording()
+                self.onRecordingFailed?("Recording stopped – the glasses camera did not come back")
+                return
+            }
+            print("[Glasses] Resuming recording (attempt \(self.recordingResumeAttempts))")
+            if await self.bringUpCamera() {
+                self.recordingResumeAttempts = 0
+            } else {
+                self.recordingInterrupted()
+            }
+        }
     }
 
     // MARK: - Flow
@@ -545,7 +624,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }.store(in: streamTokens)
 
-        stream.videoFramePublisher.listen { [weak self, gate] frame in
+        stream.videoFramePublisher.listen { [weak self, gate, videoRecorder] frame in
+            if videoRecorder.recording {
+                videoRecorder.appendVideo(frame.sampleBuffer)
+                // 30 fps: convert only now and then for the preview and Claude's frames
+                guard gate.previewDue() else { return }
+            }
             // Conversion off the main thread, only the result goes to the UI
             guard let image = frame.makeUIImage() else { return }
             let jpeg = gate.jpegIfDue(image)
@@ -585,6 +669,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             connectionStatus = .connecting
         case .stopped:
             isRunning = false
+            if isRecordingVideo { recordingInterrupted() }
             if isArmed {
                 // Ended externally (e.g. temple closed) → tear down the camera, the next photo restarts it
                 let status = connectionStatus.isReady || connectionStatus == .connecting ? restingStatus : connectionStatus
@@ -609,6 +694,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Camera failed: tear down only it (session stays for gestures) – without gestures, everything
     private func failCamera(_ message: String) {
+        if isRecordingVideo { recordingInterrupted() }
         if keepsSession {
             stopCamera(status: .error(message))
         } else {
@@ -994,6 +1080,16 @@ final class FrameGate: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         self.frameInterval = frameInterval
         self.jpegQuality = jpegQuality
+    }
+
+    private var lastPreview: Date = .distantPast
+    /// While recording: let a frame through for preview/JPEG at most every `frameInterval`
+    func previewDue() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        guard now.timeIntervalSince(lastPreview) >= frameInterval else { return false }
+        lastPreview = now
+        return true
     }
 
     func jpegIfDue(_ image: UIImage) -> Data? {

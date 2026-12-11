@@ -119,3 +119,15 @@ export const ISO_DATE = /^20\d{2}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/
 // Wi-Fi adapter (preferred because the phone is usually on Wi-Fi). Matches: "WLAN", "Wi-Fi", "en0"; rejects: "Ethernet 2".
 // https://regex101.com/?flavor=javascript&regex=wi-%3Ffi%7Cwlan%7Cwireless%7Cen0&flags=im&testString=WLAN%0AWi-Fi%0Aen0%0AEthernet%202
 export const WIFI_IFACE = /wi-?fi|wlan|wireless|en0/i
+
+// Video upload id: 32 lowercase hex characters. Matches: "3f9ac01d77e2b4a5c6d7e8f901234567"; rejects: "../x", "3F9AC01D".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B0-9a-f%5D%7B32%7D%24&flags=m&testString=3f9ac01d77e2b4a5c6d7e8f901234567%0A..%2Fx%0A3F9AC01D
+export const UPLOAD_ID = /^[0-9a-f]{32}$/
+
+// SHA-256 as 64 lowercase hex characters. Matches: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; rejects: "abc".
+// https://regex101.com/?flavor=javascript&regex=%5E%5B0-9a-f%5D%7B64%7D%24&flags=m&testString=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855%0Aabc
+export const SHA256_HEX = /^[0-9a-f]{64}$/
+
+// Recording start of a video segment, local time YYYYMMDD-HHMMSS. Matches: "20261211-131500"; rejects: "2026-12-11 13:15", "20261311-131500".
+// https://regex101.com/?flavor=javascript&regex=%5E20%5Cd%7B2%7D%280%5B1-9%5D%7C1%5B0-2%5D%29%280%5B1-9%5D%7C%5B12%5D%5Cd%7C3%5B01%5D%29-%28%5B01%5D%5Cd%7C2%5B0-3%5D%29%5B0-5%5D%5Cd%5B0-5%5D%5Cd%24&flags=m&testString=20261211-131500%0A2026-12-11%2013%3A15%0A20261311-131500
+export const RECORDED_AT = /^20\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])-([01]\d|2[0-3])[0-5]\d[0-5]\d$/
