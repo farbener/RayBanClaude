@@ -332,7 +332,7 @@ struct SettingsView: View {
             }
             VStack(alignment: .leading) {
                 LabeledContent("Send after speech pause", value: String(format: "%.1f s", viewModel.config.speechPauseThreshold))
-                Slider(value: $viewModel.config.speechPauseThreshold, in: 0.5...3.0, step: 0.25)
+                Slider(value: $viewModel.config.speechPauseThreshold, in: 0.5...5.0, step: 0.25)
             }
             Toggle("Wake word \"Hey Claude\" / \"Claudi\"", isOn: $viewModel.config.wakeWordEnabled)
             Toggle("Keep listening briefly after the answer", isOn: $viewModel.config.autoListen)
