@@ -102,6 +102,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Recording ended by itself (stream did not come back) – the session tells the user
     var onRecordingFailed: ((String) -> Void)?
     private var recordingResumeTask: Task<Void, Never>?
+    /// The start tries the settings itself – no automatic resume meanwhile
+    private var isStartingRecording = false
     private var recordingResumeAttempts = 0
     private let maxRecordingResumes = 5
     private let recordingResumeDelay: UInt64 = 3_000_000_000  // 3 s
@@ -124,9 +126,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
     private let photoStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
-    /// While recording: the toolkit's maximum (720×1280, 30 fps). Over Bluetooth the SDK may lower it by itself.
-    private let recordingStreamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .high, frameRate: 30)
-    private var streamConfig: StreamConfiguration { isRecordingVideo ? recordingStreamConfig : photoStreamConfig }
+    /// While recording: the toolkit's maximum (720×1280, 30 fps) first; if the camera does not start with it,
+    /// the next, smaller setting is tried. Over Bluetooth the SDK may also lower it by itself.
+    private let recordingStreamConfigs: [(config: StreamConfiguration, label: String)] = [
+        (StreamConfiguration(videoCodec: .hvc1, resolution: .high, frameRate: 30), "720p 30 fps"),
+        (StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 30), "504p 30 fps"),
+        (StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15), "504p 15 fps"),
+    ]
+    private var recordingConfigIndex = 0
+    private var streamConfig: StreamConfiguration {
+        isRecordingVideo ? recordingStreamConfigs[recordingConfigIndex].config : photoStreamConfig
+    }
     /// As in Meta's BirdSpotter example: touchpad and both buttons. The capture button alone
     /// reported “active” there but delivered nothing. “Back” belongs to the app – otherwise it ends the session.
     private let inputsConfig = InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
@@ -403,13 +413,33 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             stopCamera(status: .connecting)
         }
         videoRecorder.start()
-        guard await bringUpCamera() else {
-            isRecordingVideo = false
-            await videoRecorder.stop()
-            scheduleIdleStop()
-            return "The glasses camera did not start"
+        isStartingRecording = true
+        defer { isStartingRecording = false }
+        var reasons: [String] = []
+        for index in recordingStreamConfigs.indices {
+            recordingConfigIndex = index
+            if await bringUpCamera() {
+                print("[Glasses] Recording with \(recordingStreamConfigs[index].label)")
+                return nil
+            }
+            reasons.append("\(recordingStreamConfigs[index].label): \(statusText)")
+            print("[Glasses] Recording start failed with \(reasons.last ?? "")")
+            guard isRecordingVideo, isArmed else { break }
+            startTask?.cancel()
+            startTask = nil
+            stopCamera(status: .connecting)
         }
-        return nil
+        isRecordingVideo = false
+        recordingConfigIndex = 0
+        await videoRecorder.stop()
+        scheduleIdleStop()
+        return "The glasses camera did not start (\(reasons.joined(separator: "; ")))"
+    }
+
+    /// Readable camera state for error messages
+    private var statusText: String {
+        if case .error(let message) = connectionStatus { return message }
+        return connectionStatus.label
     }
 
     /// Stops the recording and finishes the open file
@@ -426,7 +456,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Stream dropped during a recording: close the file and bring the camera back a few times
     private func recordingInterrupted() {
         videoRecorder.breakSegment()
-        guard recordingResumeTask == nil else { return }
+        guard !isStartingRecording, recordingResumeTask == nil else { return }
         recordingResumeTask = Task { [weak self] in
             guard let self else { return }
             try? await Task.sleep(nanoseconds: self.recordingResumeDelay)
