@@ -23,6 +23,8 @@ enum WakeWord {
         ["hey", "clawed"], ["hey", "claws"], ["hey", "clause"], ["hey", "klaus"], ["hey", "claudia"],
         ["hey", "clot"], ["hey", "clode"], ["hey", "cloud's"], ["hey", "claude's"], ["hay", "claude"], ["hay", "cloud"],
         ["a", "claude"], ["a", "clawed"], ["heyclaude"], ["hey", "claudy"], ["hey", "klaudy"],
+        // "Hey Claude" through the glasses microphone was transcribed as "iCloud" in a real test
+        ["hey", "icloud"], ["icloud"], ["i", "cloud"],
     ]
 
     /// Helps the speech recognizer spell these words correctly
