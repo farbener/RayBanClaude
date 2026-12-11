@@ -28,10 +28,13 @@ final class VideoUploader: ObservableObject {
     private static let nameFormat = "yyyyMMdd-HHmmss"
 
     private let session: URLSession
-    private let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
+    /// Only a trigger to retry when the network changes. Wi-Fi-only is enforced by the session
+    /// (`allowsCellularAccess = false`), which also works through a VPN such as WireGuard, where a
+    /// Wi-Fi-only path monitor would report "no Wi-Fi".
+    private let monitor = NWPathMonitor()
     private var worker: Task<Void, Never>?
     private var retryTimer: Timer?
-    private var onWifi = false
+    private var networkUp = true
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -53,7 +56,7 @@ final class VideoUploader: ObservableObject {
             let ok = path.status == .satisfied
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.onWifi = ok
+                self.networkUp = ok
                 if ok { self.kick() }
                 self.refreshStatus()
             }
@@ -84,7 +87,7 @@ final class VideoUploader: ObservableObject {
 
     /// Start uploading if there is anything to do and no upload is running
     func kick() {
-        guard worker == nil, onWifi, endpoint?() != nil, !queuedFiles().isEmpty else { return }
+        guard worker == nil, networkUp, endpoint?() != nil, !queuedFiles().isEmpty else { return }
         worker = Task { [weak self] in
             await self?.drain()
             self?.worker = nil
@@ -101,7 +104,7 @@ final class VideoUploader: ObservableObject {
     }
 
     private func drain() async {
-        while let file = queuedFiles().first, onWifi, let target = endpoint?() {
+        while let file = queuedFiles().first, let target = endpoint?() {
             status = "Uploading \(queuedFiles().count) video(s)"
             switch await upload(file, base: target.base, token: target.token) {
             case .done:
@@ -190,7 +193,7 @@ final class VideoUploader: ObservableObject {
         guard worker == nil else { return }
         if pendingCount == 0 {
             status = ""
-        } else if !onWifi {
+        } else if !networkUp || status.isEmpty {
             status = "\(pendingCount) video(s) waiting for Wi-Fi"
         }
     }

@@ -340,10 +340,14 @@ final class SessionViewModel: ObservableObject {
         phoneActions.stopRecording = { [weak self] in
             guard let self else { return ActionResult(ok: false, message: "Not available") }
             guard self.rayBanManager.isRecordingVideo else { return ActionResult(ok: true, message: "No recording was running") }
-            await self.rayBanManager.stopVideoRecording()
+            let result = await self.rayBanManager.stopVideoRecording()
             self.speechManager.setRecordingTap(nil)
             self.videoUploader.kick()
-            return ActionResult(ok: true, message: "Recording stopped. It uploads over Wi-Fi.")
+            guard result.segments > 0 else {
+                let reason = result.error ?? (result.frames == 0 ? "no video frames arrived from the glasses" : "no file was written")
+                return ActionResult(ok: false, message: "Recording stopped, but nothing was saved (\(result.frames) frames): \(reason)")
+            }
+            return ActionResult(ok: true, message: "Recording stopped: \(result.segments) file(s), \(result.frames) frames. They upload over Wi-Fi.")
         }
     }
 

@@ -34,9 +34,21 @@ final class VideoRecorder: @unchecked Sendable {
     private var segmentStart: CMTime?
     private var segmentStartDate = Date()
     private var isRecording = false
+    /// Compressed frames keep their own timing, shifted onto the host clock once per recording
+    private var timeOffset: CMTime?
+    /// Result of the current recording, reported on stop
+    private var finishedSegments = 0
+    private var lastError: String?
     /// Mirror of `isRecording` for the frame callback, without waiting for the queue
     private let flagLock = NSLock()
     private var flag = false
+    private var frameCounter = 0
+
+    /// Frames that reached the recorder during the current recording (for the stop message)
+    var framesReceived: Int {
+        flagLock.lock(); defer { flagLock.unlock() }
+        return frameCounter
+    }
     /// Audio format of the current segment – a route change (glasses ↔ iPhone) starts a new segment
     private var audioFormat: AVAudioFormat?
     /// Latest microphone format seen – a new segment gets its audio track from it
@@ -61,17 +73,29 @@ final class VideoRecorder: @unchecked Sendable {
     }
 
     func start() {
+        flagLock.lock()
+        frameCounter = 0
+        flagLock.unlock()
         setFlag(true)
-        queue.async { self.isRecording = true }
+        queue.async {
+            self.isRecording = true
+            self.timeOffset = nil
+            self.finishedSegments = 0
+            self.lastError = nil
+        }
     }
 
-    /// Stops and finishes the open segment. Waits until the file is complete.
-    func stop() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    /// Stops and finishes the open segment. Waits until the file is complete and returns
+    /// how many files this recording produced and the last writer error, if any.
+    @discardableResult
+    func stop() async -> (segments: Int, error: String?) {
+        await withCheckedContinuation { (continuation: CheckedContinuation<(segments: Int, error: String?), Never>) in
             setFlag(false)
             queue.async {
                 self.isRecording = false
-                self.closeSegment { continuation.resume() }
+                self.closeSegment {
+                    self.queue.async { continuation.resume(returning: (self.finishedSegments, self.lastError)) }
+                }
             }
         }
     }
@@ -85,15 +109,61 @@ final class VideoRecorder: @unchecked Sendable {
 
     func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         let now = CMClockGetTime(CMClockGetHostTimeClock())
+        flagLock.lock()
+        frameCounter += 1
+        flagLock.unlock()
         queue.async {
-            guard self.isRecording, let retimed = Self.retime(sampleBuffer, to: now) else { return }
-            if let start = self.segmentStart, CMTimeSubtract(now, start) >= Self.segmentDuration {
+            guard self.isRecording, let retimed = self.retimed(sampleBuffer, arrival: now) else { return }
+            let time = CMSampleBufferGetPresentationTimeStamp(retimed)
+            if let start = self.segmentStart, CMTimeSubtract(time, start) >= Self.segmentDuration, Self.isKeyFrame(retimed) {
                 self.closeSegment {}
             }
-            if self.writer == nil, !self.openSegment(firstFrame: retimed, at: now) { return }
-            guard let input = self.videoInput, input.isReadyForMoreMediaData else { return } // drop when busy
-            input.append(retimed)
+            if self.writer == nil {
+                // A compressed file has to start with a key frame, otherwise it cannot be decoded
+                guard Self.isKeyFrame(retimed), self.openSegment(firstFrame: retimed, at: time) else { return }
+            }
+            guard let writer = self.writer, let input = self.videoInput, input.isReadyForMoreMediaData else { return } // drop when busy
+            if !input.append(retimed) {
+                self.lastError = writer.error?.localizedDescription ?? "Video frame rejected"
+                print("[Video] Append failed: \(self.lastError ?? "")")
+                self.closeSegment {}
+            }
         }
+    }
+
+    /// Decoded frames get the arrival time. Compressed frames keep their own presentation and
+    /// decode times (B-frame order), shifted once onto the host clock so audio lines up.
+    private func retimed(_ buffer: CMSampleBuffer, arrival: CMTime) -> CMSampleBuffer? {
+        guard CMSampleBufferGetImageBuffer(buffer) == nil else { return Self.retime(buffer, to: arrival) }
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        guard pts.isValid else { return Self.retime(buffer, to: arrival) }
+        let offset = timeOffset ?? CMTimeSubtract(arrival, pts)
+        timeOffset = offset
+        var count: CMItemCount = 0
+        CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
+        var timing = [CMSampleTimingInfo](repeating: CMSampleTimingInfo(), count: max(count, 1))
+        guard CMSampleBufferGetSampleTimingInfoArray(buffer, entryCount: timing.count, arrayToFill: &timing, entriesNeededOut: &count) == noErr else {
+            return Self.retime(buffer, to: arrival)
+        }
+        timing = timing.map { entry in
+            var shifted = entry
+            shifted.presentationTimeStamp = CMTimeAdd(entry.presentationTimeStamp, offset)
+            if entry.decodeTimeStamp.isValid { shifted.decodeTimeStamp = CMTimeAdd(entry.decodeTimeStamp, offset) }
+            return shifted
+        }
+        var copy: CMSampleBuffer?
+        let status = CMSampleBufferCreateCopyWithNewTiming(
+            allocator: kCFAllocatorDefault, sampleBuffer: buffer, sampleTimingEntryCount: timing.count,
+            sampleTimingArray: &timing, sampleBufferOut: &copy
+        )
+        return status == noErr ? copy : nil
+    }
+
+    private static func isKeyFrame(_ buffer: CMSampleBuffer) -> Bool {
+        guard CMSampleBufferGetImageBuffer(buffer) == nil,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(buffer, createIfNecessary: false) as? [[CFString: Any]],
+              let first = attachments.first else { return true }
+        return (first[kCMSampleAttachmentKey_NotSync] as? Bool) != true
     }
 
     /// PCM buffer from the speech tap (glasses microphone when the glasses are the route)
@@ -131,6 +201,7 @@ final class VideoRecorder: @unchecked Sendable {
         if let format = lastAudioFormat { addAudioInput(for: format) }
         guard writer.startWriting() else {
             self.writer = nil
+            lastError = writer.error?.localizedDescription ?? "Cannot start writing"
             print("[Video] Cannot start writing: \(writer.error?.localizedDescription ?? "unknown")")
             return false
         }
@@ -174,8 +245,12 @@ final class VideoRecorder: @unchecked Sendable {
         segmentStart = nil
         writer.finishWriting { [weak self] in
             if writer.status == .completed {
-                self?.queue.async { self?.onSegmentFinished?(writer.outputURL, startDate) }
+                self?.queue.async {
+                    self?.finishedSegments += 1
+                    self?.onSegmentFinished?(writer.outputURL, startDate)
+                }
             } else {
+                self?.queue.async { self?.lastError = writer.error?.localizedDescription ?? "Segment could not be finished" }
                 print("[Video] Segment failed: \(writer.error?.localizedDescription ?? "unknown")")
                 try? FileManager.default.removeItem(at: writer.outputURL)
             }

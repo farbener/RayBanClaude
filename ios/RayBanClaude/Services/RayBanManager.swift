@@ -442,15 +442,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         return connectionStatus.label
     }
 
-    /// Stops the recording and finishes the open file
-    func stopVideoRecording() async {
-        guard isRecordingVideo else { return }
+    /// Stops the recording and finishes the open file. Returns the number of finished files
+    /// and the last writer error, so the user hears what happened.
+    @discardableResult
+    func stopVideoRecording() async -> (segments: Int, error: String?, frames: Int) {
+        guard isRecordingVideo else { return (0, nil, 0) }
         isRecordingVideo = false
         recordingResumeTask?.cancel()
         recordingResumeTask = nil
-        await videoRecorder.stop()
-        guard isArmed, camera != nil else { return }
-        if keepsSession { stopCamera(status: restingStatus) } else { teardown(status: .standby) }
+        let result = await videoRecorder.stop()
+        let frames = videoRecorder.framesReceived
+        if isArmed, camera != nil {
+            if keepsSession { stopCamera(status: restingStatus) } else { teardown(status: .standby) }
+        }
+        return (result.segments, result.error, frames)
     }
 
     /// Stream dropped during a recording: close the file and bring the camera back a few times
