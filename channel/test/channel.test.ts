@@ -4,7 +4,7 @@
  */
 
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { mkdtempSync, rmSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { Subprocess } from 'bun'
@@ -21,6 +21,13 @@ const HTTP_UNAUTHORIZED = 401
 const HTTP_FORBIDDEN = 403
 const HTTP_UNSUPPORTED_MEDIA = 415
 const HTTP_TOO_MANY = 429
+const HTTP_CONFLICT = 409
+const HTTP_UNPROCESSABLE = 422
+const UPLOAD_ID = '0123456789abcdef0123456789abcdef'
+const RECORDED_AT = '20261211-131500'
+/** Tiny MP4-like file: size box + "ftyp" brand + filler, split into two chunks */
+const FAKE_MP4 = new TextEncoder().encode('\u0000\u0000\u0000\u0018ftypisomfake-video-payload')
+const FIRST_CHUNK_BYTES = 10
 const JSONRPC = '2.0'
 const PROTOCOL = '2025-06-18'
 const PERMISSION_ID = 'tbxkq'
@@ -40,7 +47,8 @@ interface RpcMessage {
 }
 
 const home = mkdtempSync(join(tmpdir(), 'raybanclaude-test-'))
-const testEnv = { ...process.env, HOME: home, USERPROFILE: home, RAYBANCLAUDE_PORT: String(TEST_PORT), RAYBANCLAUDE_NO_BROWSER: '1' }
+const videoDir = join(home, 'videos')
+const testEnv = { ...process.env, HOME: home, USERPROFILE: home, RAYBANCLAUDE_PORT: String(TEST_PORT), RAYBANCLAUDE_NO_BROWSER: '1', RAYBANCLAUDE_VIDEO_DIR: videoDir }
 const BRIDGE_INIT_ID = 1
 const BRIDGE_CALL_ID = 2
 const received: RpcMessage[] = []
@@ -289,6 +297,58 @@ describe('Phone actions (phone_action)', () => {
     expect(noText.isError).toBe(true)
     expect(inbox.some(m => m.type === 'phone_action')).toBe(false)
     ws.close()
+  })
+})
+
+describe('Video recording and upload', () => {
+  test('record_video_start/stop go to the app', async () => {
+    const { ws, inbox } = await openSocket()
+    const start = rpc('tools/call', { name: 'phone_action', arguments: { action: 'record_video_start' } })
+    const sent = await waitFor(() => inbox.find(m => m.action === 'record_video_start'), 'record_video_start')
+    ws.send(JSON.stringify({ type: 'action_result', id: sent.id, ok: true, message: 'Recording' }))
+    expect((await start).isError).toBeFalsy()
+    const stop = rpc('tools/call', { name: 'phone_action', arguments: { action: 'record_video_stop' } })
+    const sentStop = await waitFor(() => inbox.find(m => m.action === 'record_video_stop'), 'record_video_stop')
+    ws.send(JSON.stringify({ type: 'action_result', id: sentStop.id, ok: true, message: 'Stopped' }))
+    expect((await stop).isError).toBeFalsy()
+    ws.close()
+  })
+
+  const chunk = (offset: number, bytes: Uint8Array, id: string = UPLOAD_ID): Promise<Response> =>
+    authed('/api/video/chunk', { method: 'POST', body: bytes, headers: { 'X-Upload-Id': id, 'X-Offset': String(offset) } })
+  const finish = (sha256: string): Promise<Response> =>
+    authed('/api/video/finish', { method: 'POST', body: JSON.stringify({ upload_id: UPLOAD_ID, sha256, recorded_at: RECORDED_AT }) })
+  const sha = (bytes: Uint8Array): string => new Bun.CryptoHasher('sha256').update(bytes).digest('hex')
+
+  test('chunks resume at the server size, finish checks the hash and moves the file', async () => {
+    const first = FAKE_MP4.subarray(0, FIRST_CHUNK_BYTES)
+    const rest = FAKE_MP4.subarray(FIRST_CHUNK_BYTES)
+    expect((await chunk(0, first)).status).toBe(HTTP_OK)
+    const conflict = await chunk(0, first) // lost response → app retries the same chunk
+    expect(conflict.status).toBe(HTTP_CONFLICT)
+    expect(((await conflict.json()) as { size: number }).size).toBe(FIRST_CHUNK_BYTES)
+    expect(((await (await chunk(FIRST_CHUNK_BYTES, rest)).json()) as { size: number }).size).toBe(FAKE_MP4.length)
+
+    const done = await finish(sha(FAKE_MP4))
+    expect(done.status).toBe(HTTP_OK)
+    const body = (await done.json()) as { name: string }
+    expect(body.name).toBe(join('2026-12-11', '131500-01234567.mp4'))
+    expect(readFileSync(join(videoDir, body.name))).toEqual(Buffer.from(FAKE_MP4))
+    expect((await finish(sha(FAKE_MP4))).status).toBe(HTTP_OK) // retry after a lost response is fine
+  })
+
+  test('a wrong hash discards the partial upload so the app starts over', async () => {
+    const otherId = 'fedcba9876543210fedcba9876543210'
+    expect((await chunk(0, FAKE_MP4, otherId)).status).toBe(HTTP_OK)
+    const bad = await authed('/api/video/finish', { method: 'POST', body: JSON.stringify({ upload_id: otherId, sha256: '0'.repeat(64), recorded_at: RECORDED_AT }) }) // eslint-disable-line ts-patterns/no-magic-numbers
+    expect(bad.status).toBe(HTTP_UNPROCESSABLE)
+    expect(existsSync(join(videoDir, '.partial', `${otherId}.part`))).toBe(false)
+  })
+
+  test('video endpoints reject bad ids and missing tokens', async () => {
+    expect((await chunk(0, FAKE_MP4, '../../etc/passwd')).status).toBe(HTTP_BAD_REQUEST)
+    const anonymous = await fetch(`${BASE}/api/video/chunk`, { method: 'POST', body: FAKE_MP4 })
+    expect(anonymous.status).toBe(HTTP_UNAUTHORIZED)
   })
 })
 

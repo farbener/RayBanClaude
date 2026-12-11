@@ -19,6 +19,12 @@ enum WakeWord {
         ["oye", "claude"], ["oye", "claud"], ["oye", "clod"], ["oye", "claudi"], ["ey", "claude"], ["ei", "claude"], ["hola", "claude"],
         ["hi", "claude"], ["hallo", "claude"], ["hello", "claude"], ["ok", "claude"], ["okay", "claude"], ["he", "claude"], ["hei", "claude"],
         ["claudi"], ["klaudi"], ["claudie"], ["klaudie"], ["clodi"], ["glaudi"],
+        // Mishearings seen with the glasses microphone (Bluetooth call quality, 8–16 kHz)
+        ["hey", "clawed"], ["hey", "claws"], ["hey", "clause"], ["hey", "klaus"], ["hey", "claudia"],
+        ["hey", "clot"], ["hey", "clode"], ["hey", "cloud's"], ["hey", "claude's"], ["hay", "claude"], ["hay", "cloud"],
+        ["a", "claude"], ["a", "clawed"], ["heyclaude"], ["hey", "claudy"], ["hey", "klaudy"],
+        // "Hey Claude" through the glasses microphone was transcribed as "iCloud" in a real test
+        ["hey", "icloud"], ["icloud"], ["i", "cloud"],
     ]
 
     /// Helps the speech recognizer spell these words correctly

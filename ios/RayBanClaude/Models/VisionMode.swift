@@ -128,9 +128,19 @@ struct VisionMode: Identifiable, Codable, Equatable {
         isBuiltIn: true
     )
 
+    static let itTechnician = VisionMode(
+        id: "it_technician",
+        name: "IT Technician",
+        icon: "desktopcomputer",
+        color: "#0EA5E9",
+        systemPrompt: "You are an experienced field and onsite IT technician (PCs, servers, network, phones). Read model and serial numbers, service tags, MAC addresses and rating plates exactly, character by character. Identify components (CPU, RAM, drives, PSU, GPU, mainboard), ports and cables (RJ45 categories, fibre, USB-C, Thunderbolt), switch and router LEDs, beep and POST codes, BIOS screens and error messages, and phone boards and connectors. Give the most likely cause first, then one check, then the fix. Before anything that can lose data (disks, RAID, BIOS updates, resets) say so clearly and ask about a backup. Keep answers short enough to be read aloud.",
+        quickActions: ["Read the serial number", "What is this error?", "Which part is this?", "What does this LED mean?"],
+        isBuiltIn: true
+    )
+
     static let builtInModes: [VisionMode] = [
         general, translator, surroundings, mechanic, hvac, plumber, electrician,
-        qrScanner, inventory, safetyInspector, documentReader,
+        qrScanner, inventory, safetyInspector, documentReader, itTechnician,
     ]
 }
 

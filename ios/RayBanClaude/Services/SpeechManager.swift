@@ -152,6 +152,10 @@ final class SpeechManager: NSObject, ObservableObject {
     private var standbyRefreshTimer: Timer?
     private var pauseThreshold: TimeInterval = 1.5
     private var pauseHandled = false
+    /// Text from earlier recognition tasks of the same command (Apple ends a task after its own short pause)
+    private var carriedText = ""
+    private var continuations = 0
+    private let maxContinuations = 30
     /// Command came via the wake word → only the part after it counts
     private var viaWakeWord = false
     /// Every recognition session gets a number – callbacks from old sessions are ignored
@@ -226,13 +230,7 @@ final class SpeechManager: NSObject, ObservableObject {
         }
         try ensureEngineRunning()
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-        request.contextualStrings = WakeWord.contextualStrings
-        if recognizer.supportsOnDeviceRecognition {
-            request.requiresOnDeviceRecognition = true // Privacy: speech does not leave the iPhone
-        }
+        let request = makeRequest(for: recognizer)
         recognitionRequest = request
         sink.set(request)
 
@@ -241,6 +239,8 @@ final class SpeechManager: NSObject, ObservableObject {
         pauseHandled = false
         viaWakeWord = false
         transcribedText = ""
+        carriedText = ""
+        continuations = 0
         listenMode = mode
 
         if mode == .standby {
@@ -255,7 +255,23 @@ final class SpeechManager: NSObject, ObservableObject {
             startNoSpeechTimer(noSpeechTimeout, session: session)
         }
 
-        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+        recognitionTask = recognizer.recognitionTask(with: request, resultHandler: resultHandler(session: session))
+    }
+
+    private func makeRequest(for recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.contextualStrings = WakeWord.contextualStrings
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true // Privacy: speech does not leave the iPhone
+        }
+        return request
+    }
+
+    // Called on Apple's recognition queue, so not tied to the main actor.
+    nonisolated private func resultHandler(session: Int) -> @Sendable (SFSpeechRecognitionResult?, Error?) -> Void {
+        { [weak self] result, error in
             let text = result?.bestTranscription.formattedString
             let isFinal = result?.isFinal ?? false
             let failed = error != nil
@@ -265,6 +281,29 @@ final class SpeechManager: NSObject, ObservableObject {
                 if failed && !self.pauseHandled { self.handleRecognitionEnd() }
             }
         }
+    }
+
+    /// Apple ends a recognition task after its own short pause (isFinal) or after about a minute.
+    /// For a command only our pause setting decides when Lukas is done: keep the text and listen on
+    /// with a fresh task on the same microphone stream.
+    private func continueCommand() {
+        guard listenMode == .command, !pauseHandled, continuations < maxContinuations,
+              let recognizer = speechRecognizer, recognizer.isAvailable else {
+            handlePause()
+            return
+        }
+        continuations += 1
+        carriedText = transcribedText
+        viaWakeWord = false // the wake word was in the first part only
+        generation += 1 // ignore the old task's last callbacks
+        let session = generation
+        recognitionRequest?.endAudio()
+        recognitionTask?.cancel()
+        let request = makeRequest(for: recognizer)
+        recognitionRequest = request
+        sink.set(request)
+        recognitionTask = recognizer.recognitionTask(with: request, resultHandler: resultHandler(session: session))
+        resetSilenceTimer()
     }
 
     func stopListening() {
@@ -282,6 +321,7 @@ final class SpeechManager: NSObject, ObservableObject {
         recognitionTask = nil
         listenMode = nil
         transcribedText = ""
+        carriedText = ""
     }
 
     // MARK: Recording (runs continuously while listening)
@@ -296,8 +336,8 @@ final class SpeechManager: NSObject, ObservableObject {
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 throw SpeechError.inputNotReady
             }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
-                sink.append(buffer)
+            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, when in
+                sink.append(buffer, at: when)
             }
             tapInstalled = true
         }
@@ -305,6 +345,12 @@ final class SpeechManager: NSObject, ObservableObject {
             audioEngine.prepare()
             try audioEngine.start()
         }
+    }
+
+    /// Microphone audio for a video recording (nil = off). Also starts the microphone if the wake word is off.
+    func setRecordingTap(_ tap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?) {
+        sink.setRecordingTap(tap)
+        if tap != nil { try? ensureEngineRunning() }
     }
 
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
@@ -353,10 +399,11 @@ final class SpeechManager: NSObject, ObservableObject {
         case .command:
             noSpeechTimer?.invalidate()
             noSpeechTimer = nil
-            transcribedText = viaWakeWord ? (WakeWord.command(in: text) ?? text) : text
+            let segment = viaWakeWord ? (WakeWord.command(in: text) ?? text) : text
+            transcribedText = [carriedText, segment].filter { !$0.isEmpty }.joined(separator: " ")
             guard !transcribedText.isEmpty else { return }
             resetSilenceTimer()
-            if isFinal { handlePause() }
+            if isFinal { continueCommand() }
         case nil:
             break
         }
@@ -366,6 +413,10 @@ final class SpeechManager: NSObject, ObservableObject {
     private func handleRecognitionEnd() {
         if listenMode == .standby {
             scheduleStandbyRestart()
+            return
+        }
+        if listenMode == .command, !transcribedText.isEmpty, !pauseHandled {
+            continueCommand()
             return
         }
         let heard = transcribedText
@@ -504,6 +555,14 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 final class RecognitionSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var recordingTap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+
+    /// Microphone audio for a video recording (nil = off)
+    func setRecordingTap(_ tap: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?) {
+        lock.lock()
+        recordingTap = tap
+        lock.unlock()
+    }
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
@@ -511,11 +570,13 @@ final class RecognitionSink: @unchecked Sendable {
         lock.unlock()
     }
 
-    func append(_ buffer: AVAudioPCMBuffer) {
+    func append(_ buffer: AVAudioPCMBuffer, at when: AVAudioTime) {
         lock.lock()
         let current = request
+        let tap = recordingTap
         lock.unlock()
         current?.append(buffer)
+        tap?(buffer, when)
     }
 }
 

@@ -23,6 +23,7 @@ New in 2.1.0 (from the branches of 20.10., merged into `main` on 24.10.):
 - Both branches merged (conflict in `SettingsView.swift` resolved), iOS build green without warnings, simulator smoke test green.
 
 ## Done recently
+- 2026-12-11: Video recording from the glasses (branch `feature/glasses-video-recording`): `phone_action` gets `record_video_start` / `record_video_stop`; the app records the camera stream at `.high` (720×1280) / 30 fps plus the glasses microphone into 5-minute MP4 segments (`VideoRecorder.swift`) and uploads them over Wi-Fi only, resumable in chunks with SHA-256 check (`VideoUploader.swift` → `POST /api/video/chunk` + `/api/video/finish`, `channel/lib/video.ts`). Server side is off unless `RAYBANCLAUDE_VIDEO_DIR` is set. Not yet tested on real glasses.
 - 2026-10-24: Version 2.1.0 on `main`: iPhone app in Jarvis look + glasses gestures (off by default); handover from the local chats (18.–20.10.) incorporated.
 - 2026-10-24: Cloud start hook (Philip's skills in cloud sessions).
 - 2026-10-20: Gestures (double-tap, Capture button) and iPhone app in Jarvis look built on separate branches, builds green.

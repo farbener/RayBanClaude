@@ -14,6 +14,7 @@ import UserNotifications
 struct PhoneAction: Identifiable {
     enum Kind: String {
         case timer, alarm, cancel_timer, call, message, navigate, reminder, save_photo, location
+        case record_video_start, record_video_stop
     }
 
     let id: String
@@ -85,6 +86,9 @@ final class PhoneActionHandler: NSObject, ObservableObject {
     var latestPhoto: (() async -> Data?)?
     /// Memory for “Remember where I parked”
     weak var memory: MemoryStore?
+    /// Video recording from the glasses camera (set by the session)
+    var startRecording: (() async -> ActionResult)?
+    var stopRecording: (() async -> ActionResult)?
 
     private let center = UNUserNotificationCenter.current()
     private let contactStore = CNContactStore()
@@ -136,6 +140,10 @@ final class PhoneActionHandler: NSObject, ObservableObject {
             return await savePhoto()
         case .location:
             return await locate(label: action.label)
+        case .record_video_start:
+            return await startRecording?() ?? ActionResult(ok: false, message: "Recording is not available")
+        case .record_video_stop:
+            return await stopRecording?() ?? ActionResult(ok: false, message: "Recording is not available")
         }
     }
 

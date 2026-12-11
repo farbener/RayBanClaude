@@ -297,6 +297,7 @@ struct ContentView: View {
                     .foregroundStyle(frameSourceColor)
                 if viewModel.activeFrameSource == .rayBan {
                     BatteryBadge(rayBanManager: viewModel.rayBanManager)
+                    RecordingBadge(rayBanManager: viewModel.rayBanManager, uploader: viewModel.videoUploader)
                 }
             }
             .padding(.horizontal, 10)
@@ -851,6 +852,26 @@ struct BatteryBadge: View {
                 .font(.hudMono(11, weight: .medium))
                 .foregroundStyle(battery < 15 ? Color.hudBad : Color.hudInk)
                 .accessibilityLabel("Glasses battery \(battery) percent")
+        }
+    }
+}
+
+/// "● REC" while recording; otherwise how many clips still wait for the upload
+struct RecordingBadge: View {
+    @ObservedObject var rayBanManager: RayBanManager
+    @ObservedObject var uploader: VideoUploader
+
+    var body: some View {
+        if rayBanManager.isRecordingVideo {
+            Text("● REC")
+                .font(.hudMono(11, weight: .medium))
+                .foregroundStyle(Color.hudBad)
+                .accessibilityLabel("Video recording")
+        } else if uploader.pendingCount > 0 {
+            Text("↑ \(uploader.pendingCount)")
+                .font(.hudMono(11, weight: .medium))
+                .foregroundStyle(Color.hudInk)
+                .accessibilityLabel(uploader.status.isEmpty ? "\(uploader.pendingCount) videos waiting for upload" : uploader.status)
         }
     }
 }
