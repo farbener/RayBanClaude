@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-26-intel] # macos-latest queue kept cancelling (14.12.)
     runs-on: ${{ matrix.os }}
     defaults:
       run:
