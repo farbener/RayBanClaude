@@ -23,5 +23,8 @@
     "@types/node": "^26.6.5",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2"
   }
 }
